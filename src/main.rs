@@ -12,9 +12,10 @@ use funes::hub;
 use funes::memory;
 use funes::ui::banner::Banner;
 
-use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use anyhow::{bail, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 #[derive(Parser)]
 #[command(name = "funes", version, about = "Recall over your past AI agent sessions.")]
@@ -221,13 +222,8 @@ enum Cmd {
         #[arg(short, long)]
         force: bool,
     },
-    /// Run as an MCP server over stdio (for Claude Code, Cursor, …).
-    Mcp {
-        /// Memory to serve — an `<org>/<repo>` shorthand, an `hf://…` URI, a local path, or `local`.
-        /// Defaults to the memory this host is bound to, else your local memory.
-        #[arg(value_name = "MEMORY")]
-        memory: Option<String>,
-    },
+    /// Serve read tools over MCP, using stdio or Streamable HTTP (for Claude Code, Cursor, ...).
+    Mcp(McpArgs),
     /// Bind this host to a memory: every installed agent recalls from it and publishes to it.
     ///
     /// Re-runs each installed agent's setup on the memory, and does the first push when this host
@@ -262,6 +258,60 @@ enum Cmd {
         #[arg(value_name = "AGENT")]
         agent: String,
     },
+}
+
+// Borges first published "Funes el memorioso" in 1942.
+const DEFAULT_MCP_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1942);
+
+#[derive(Clone, Copy, ValueEnum)]
+enum McpTransport {
+    Stdio,
+    StreamableHttp,
+}
+
+#[derive(Args)]
+struct McpArgs {
+    /// Memory to serve — an `<org>/<repo>` shorthand, an `hf://…` URI, a local path, or `local`.
+    /// Defaults to the memory this host is bound to, else your local memory.
+    #[arg(value_name = "MEMORY")]
+    memory: Option<String>,
+    /// `stdio` runs one server per agent session, each loading its own models; `streamable-http`
+    /// runs one long-lived server that every session shares.
+    #[arg(long, value_enum, default_value = "stdio")]
+    transport: McpTransport,
+    /// HTTP listen address (default: 127.0.0.1:1942). Port 0 selects an available port.
+    #[arg(long, value_name = "ADDRESS")]
+    bind: Option<SocketAddr>,
+    /// Additional HTTP Host authority to accept; repeat for multiple names. Loopback names
+    /// and a concrete bound IP are already allowed. A wildcard bind does not allow every Host.
+    #[arg(long, value_name = "HOST")]
+    allowed_host: Vec<String>,
+    /// Additional browser Origin to accept (scheme://host:port); repeat for multiple origins.
+    /// Local endpoint origins are already allowed. Requests without Origin are permitted.
+    #[arg(long, value_name = "ORIGIN")]
+    allowed_origin: Vec<String>,
+}
+
+impl McpArgs {
+    async fn run(self) -> Result<()> {
+        match self.transport {
+            McpTransport::Stdio => {
+                if self.bind.is_some() || !self.allowed_host.is_empty() || !self.allowed_origin.is_empty() {
+                    bail!("--bind, --allowed-host and --allowed-origin require --transport streamable-http");
+                }
+                mcp::run(self.memory).await
+            }
+            McpTransport::StreamableHttp => {
+                mcp::run_http(
+                    self.memory,
+                    self.bind.unwrap_or(DEFAULT_MCP_BIND),
+                    self.allowed_host,
+                    self.allowed_origin,
+                )
+                .await
+            }
+        }
+    }
 }
 
 // The `[MEMORY]` positional of `add`; the user-facing help comes from the field doc below.
@@ -486,7 +536,7 @@ async fn run() -> Result<()> {
         }
         Cmd::Scrub => scrub::run().await,
         Cmd::Update { force } => update::run(force).await,
-        Cmd::Mcp { memory } => mcp::run(memory).await,
+        Cmd::Mcp(args) => args.run().await,
         Cmd::Bind { memory } => bind::run(&memory).await,
         Cmd::Add { agent, memory, from } => add::run(&agent, memory.memory.as_deref(), from.as_deref()).await,
         Cmd::Remove { agent } => add::remove(&agent).await,
